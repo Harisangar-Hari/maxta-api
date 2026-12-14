@@ -22,8 +22,8 @@ async function bootstrap() {
       'http://localhost:5174',
       'http://localhost:5175',
       'http://localhost:5176',
-      'https://divolca-pos.vercel.app',
-      'https://divolca-admin.vercel.app'
+      'https://maxta-pos.vercel.app',
+      'https://maxta-admin.vercel.app'
     ],
 
     methods: [
