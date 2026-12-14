@@ -6,6 +6,17 @@ import { randomUUID } from 'crypto';
 import * as XLSX from 'xlsx';
 import PDFDocument from 'pdfkit';
 
+// Money is stored as Decimal without a fixed scale, so a value can be 1999.999999.
+// Round every amount to 2 decimals before it is printed.
+const round2 = (value: unknown): number => {
+    const n = Number(value);
+    if (!Number.isFinite(n)) return 0;
+    return Math.round((n + Number.EPSILON) * 100) / 100;
+};
+
+const moneyText = (value: unknown): string =>
+    round2(value).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+
 interface StockFilterOptions {
     categoryId?: string;
     brandId?: string;
@@ -360,11 +371,18 @@ export class ReportsService {
         // ✅ Import pdfkit with require (more reliable)
         const PDFDocument = require('pdfkit');
 
-        // Create a new PDF document
+        const PRIMARY = '#A80E33';
+        const ZEBRA = '#F7EAEA';
+        const GRID = '#E2CBD1';
+        const INK = '#2A0D14';
+        const MUTED = '#6B5A5F';
+
+        // Create a new PDF document (bufferPages keeps the page numbers correct)
         const doc = new PDFDocument({
             size: 'A4',
             layout: 'landscape',
-            margins: { top: 30, bottom: 30, left: 30, right: 30 }
+            bufferPages: true,
+            margins: { top: 30, bottom: 30, left: 30, right: 30 },
         });
 
         // Create a promise to handle the PDF generation
@@ -409,180 +427,177 @@ export class ReportsService {
             });
 
             try {
-                // ============================
-                // Build the PDF Content
-                // ============================
+                const left = doc.page.margins.left;
+                const usableWidth = doc.page.width - doc.page.margins.left - doc.page.margins.right;
+                const bottomLimit = () => doc.page.height - doc.page.margins.bottom - 26;
 
+                // Cut text to the column width, so a long value never runs into the next column.
+                const fit = (value: any, width: number, fontSize: number) => {
+                    const text = String(value === null || value === undefined || value === '' ? '-' : value);
+                    const maxChars = Math.max(3, Math.floor((width - 8) / (fontSize * 0.5)));
+                    return text.length > maxChars ? text.slice(0, maxChars - 1) + '…' : text;
+                };
+
+                // ============================
                 // Header
-                doc.fontSize(20);
-                doc.font('Helvetica-Bold');
-                doc.fillColor('#0B6E4F');
-                doc.text('Stock In Hand Report', { align: 'center' });
-                doc.moveDown(0.5);
+                // ============================
+                doc.font('Helvetica-Bold').fontSize(18).fillColor(PRIMARY);
+                doc.text('Stock In Hand Report', left, doc.y, { width: usableWidth, align: 'center' });
 
-                // Date
-                doc.fontSize(10);
-                doc.font('Helvetica');
-                doc.fillColor('#666666');
-                const now = new Date();
-                const dateStr = now.toLocaleString('en-US', {
+                const dateStr = new Date().toLocaleString('en-GB', {
                     year: 'numeric',
                     month: 'long',
                     day: 'numeric',
                     hour: '2-digit',
-                    minute: '2-digit'
+                    minute: '2-digit',
                 });
-                doc.text(`Generated: ${dateStr}`, { align: 'center' });
-                doc.moveDown(1);
+                doc.moveDown(0.3);
+                doc.font('Helvetica').fontSize(9).fillColor(MUTED);
+                doc.text(`Generated: ${dateStr}`, left, doc.y, { width: usableWidth, align: 'center' });
+                doc.moveDown(0.9);
 
-                // Summary
+                // ============================
+                // Summary (4 equal boxes, same baseline)
+                // ============================
                 const totalItems = products.length;
-                const totalQuantity = products.reduce((sum, p) => sum + (p.StockQty || 0), 0);
+                const totalQuantity = products.reduce((sum, p) => sum + Number(p.StockQty || 0), 0);
                 const totalValue = products.reduce((sum, p) => sum + Number(p.Amount || 0), 0);
                 const lowStockItems = products.filter((p) => p.Status === 'LOW_STOCK').length;
 
-                doc.fontSize(10);
-                doc.font('Helvetica');
-                doc.fillColor('#000000');
-                doc.text(`Total Items: ${totalItems}`, 30, doc.y);
-                doc.text(`Total Quantity: ${totalQuantity}`, 200, doc.y - 12);
-                doc.text(`Total Value: LKR ${totalValue.toFixed(2)}`, 370, doc.y - 12);
-                doc.text(`Low Stock Items: ${lowStockItems}`, 540, doc.y - 12);
+                const summary = [
+                    { label: 'TOTAL ITEMS', value: String(totalItems) },
+                    { label: 'TOTAL QUANTITY', value: String(round2(totalQuantity)) },
+                    { label: 'TOTAL VALUE (LKR)', value: moneyText(totalValue) },
+                    { label: 'LOW STOCK ITEMS', value: String(lowStockItems) },
+                ];
+                const boxGap = 8;
+                const boxWidth = (usableWidth - boxGap * (summary.length - 1)) / summary.length;
+                const boxHeight = 36;
+                const boxY = doc.y;
+                summary.forEach((item, index) => {
+                    const x = left + index * (boxWidth + boxGap);
+                    doc.roundedRect(x, boxY, boxWidth, boxHeight, 4).fill(ZEBRA);
+                    doc.fillColor(MUTED).font('Helvetica').fontSize(7);
+                    doc.text(item.label, x + 8, boxY + 8, { width: boxWidth - 16, align: 'left', lineBreak: false });
+                    doc.fillColor(INK).font('Helvetica-Bold').fontSize(11);
+                    doc.text(item.value, x + 8, boxY + 20, { width: boxWidth - 16, align: 'left', lineBreak: false });
+                });
+                doc.y = boxY + boxHeight;
                 doc.moveDown(1);
 
-                // Table Headers
-                const startX = 30;
-                let currentY = doc.y + 10;
-                const rowHeight = 18;
-                const colWidths = {
-                    name: 70,
-                    barcode: 45,
-                    sku: 40,
-                    qty: 25,
-                    unit: 25,
-                    costPrice: 35,
-                    sellPrice: 35,
-                    totalValue: 40,
-                    status: 30,
+                // ============================
+                // Table
+                // ============================
+                const cols = [
+                    { title: 'Item Name', width: 165, align: 'left', font: 7 },
+                    { title: 'Barcode', width: 95, align: 'left', font: 7 },
+                    { title: 'SKU', width: 85, align: 'left', font: 7 },
+                    { title: 'QTY', width: 40, align: 'right', font: 7 },
+                    { title: 'Unit', width: 45, align: 'center', font: 7 },
+                    { title: 'Cost Price', width: 85, align: 'right', font: 7 },
+                    { title: 'Sell Price', width: 85, align: 'right', font: 7 },
+                    { title: 'Total Value', width: 90, align: 'right', font: 7 },
+                    { title: 'Status', width: 55, align: 'center', font: 7 },
+                ];
+                const tableWidth = cols.reduce((sum, c) => sum + c.width, 0);
+                const tableX = left + Math.max(0, (usableWidth - tableWidth) / 2);
+                const rowHeight = 17;
+                let y = doc.y;
+
+                const drawHeaderRow = () => {
+                    doc.rect(tableX, y, tableWidth, rowHeight).fill(PRIMARY);
+                    doc.font('Helvetica-Bold').fontSize(7.5).fillColor('#FFFFFF');
+                    let x = tableX;
+                    cols.forEach((col) => {
+                        doc.text(fit(col.title, col.width, 7.5), x + 4, y + 5, {
+                            width: col.width - 8,
+                            align: col.align as any,
+                            lineBreak: false,
+                        });
+                        x += col.width;
+                    });
+                    y += rowHeight;
+                    doc.fillColor(INK);
                 };
 
-                // Calculate table width
-                const tableWidth = Object.values(colWidths).reduce((a, b) => a + b, 0);
-                const xStart = (doc.page.width - tableWidth) / 2;
-
-                // Draw header background
-                let xPos = xStart;
-                doc.rect(xStart, currentY, tableWidth, rowHeight)
-                    .fill('#0B6E4F');
-
-                // Header text
-                doc.fontSize(8);
-                doc.font('Helvetica-Bold');
-                doc.fillColor('#FFFFFF');
-
-                const headers = [
-                    { text: 'Item Name', width: colWidths.name },
-                    { text: 'Barcode', width: colWidths.barcode },
-                    { text: 'SKU', width: colWidths.sku },
-                    { text: 'QTY', width: colWidths.qty },
-                    { text: 'Unit', width: colWidths.unit },
-                    { text: 'Cost Price', width: colWidths.costPrice },
-                    { text: 'Sell Price', width: colWidths.sellPrice },
-                    { text: 'Total Value', width: colWidths.totalValue },
-                    { text: 'Status', width: colWidths.status },
-                ];
-
-                xPos = xStart;
-                headers.forEach((header) => {
-                    doc.text(header.text, xPos + 3, currentY + 4, {
-                        width: header.width - 6,
-                        align: 'center'
-                    });
-                    xPos += header.width;
-                });
-
-                currentY += rowHeight;
-
-                // Draw rows
-                doc.fontSize(7);
-                doc.font('Helvetica');
-                doc.fillColor('#000000');
+                drawHeaderRow();
 
                 products.forEach((product, index) => {
-                    // Check for page break
-                    if (currentY > doc.page.height - 50) {
+                    if (y + rowHeight > bottomLimit()) {
                         doc.addPage();
-                        currentY = 30;
-
-                        // Redraw header on new page
-                        doc.rect(xStart, currentY, tableWidth, rowHeight)
-                            .fill('#0B6E4F');
-                        doc.fontSize(8);
-                        doc.font('Helvetica-Bold');
-                        doc.fillColor('#FFFFFF');
-
-                        xPos = xStart;
-                        headers.forEach((header) => {
-                            doc.text(header.text, xPos + 3, currentY + 4, {
-                                width: header.width - 6,
-                                align: 'center'
-                            });
-                            xPos += header.width;
-                        });
-
-                        currentY += rowHeight;
-                        doc.fontSize(7);
-                        doc.font('Helvetica');
-                        doc.fillColor('#000000');
+                        y = doc.page.margins.top;
+                        drawHeaderRow();
                     }
 
-                    // Alternating row colors
-                    if (index % 2 === 0) {
-                        doc.rect(xStart, currentY, tableWidth, rowHeight)
-                            .fill('#F3F4F6');
+                    // Alternating row color
+                    if (index % 2 === 1) {
+                        doc.rect(tableX, y, tableWidth, rowHeight).fill(ZEBRA);
                     }
 
-                    // Row data
-                    const rowData = [
-                        { text: product.Name || '-', width: colWidths.name, align: 'left' },
-                        { text: product.Barcode || '-', width: colWidths.barcode, align: 'center' },
-                        { text: product.SKU || '-', width: colWidths.sku, align: 'center' },
-                        { text: String(product.StockQty || 0), width: colWidths.qty, align: 'center' },
-                        { text: product.Unit || 'pcs', width: colWidths.unit, align: 'center' },
-                        { text: `LKR ${Number(product.CostPrice || 0).toFixed(2)}`, width: colWidths.costPrice, align: 'right' },
-                        { text: `LKR ${Number(product.Price || 0).toFixed(2)}`, width: colWidths.sellPrice, align: 'right' },
-                        { text: `LKR ${Number(product.Amount || 0).toFixed(2)}`, width: colWidths.totalValue, align: 'right' },
-                        { text: product.Status === 'LOW_STOCK' ? '⚠️ Low' : '✅ OK', width: colWidths.status, align: 'center' },
+                    const cells = [
+                        String(product.Name || '-'),
+                        String(product.Barcode || '-'),
+                        String(product.SKU || '-'),
+                        `LKR ${moneyText(product.CostPrice)}`,
+                        `LKR ${moneyText(product.Price)}`,
+                        `LKR ${moneyText(product.Amount)}`,
                     ];
 
-                    doc.fillColor('#000000');
-                    xPos = xStart;
+                    // Row data, same column order as the header
+                    const rowData = [
+                        { text: cells[0], col: cols[0], bold: true },
+                        { text: cells[1], col: cols[1], bold: false },
+                        { text: cells[2], col: cols[2], bold: false },
+                        { text: String(round2(Number(product.StockQty || 0))), col: cols[3], bold: false },
+                        { text: String(product.Unit || 'pcs'), col: cols[4], bold: false },
+                        { text: cells[3], col: cols[5], bold: false },
+                        { text: cells[4], col: cols[6], bold: false },
+                        { text: cells[5], col: cols[7], bold: false },
+                        { text: product.Status === 'LOW_STOCK' ? 'Low' : 'OK', col: cols[8], bold: false },
+                    ];
+
+                    let x = tableX;
                     rowData.forEach((cell) => {
-                        doc.text(cell.text, xPos + 3, currentY + 3, {
-                            width: cell.width - 6,
-                            align: cell.align as any
+                        doc.font(cell.bold ? 'Helvetica-Bold' : 'Helvetica')
+                            .fontSize(cell.col.font)
+                            .fillColor(INK);
+                        doc.text(fit(cell.text, cell.col.width, cell.col.font), x + 4, y + 5, {
+                            width: cell.col.width - 8,
+                            align: cell.col.align as any,
+                            lineBreak: false,
                         });
-                        xPos += cell.width;
+                        x += cell.col.width;
                     });
 
-                    currentY += rowHeight;
+                    // Row line keeps every row the same height and aligned
+                    doc.moveTo(tableX, y + rowHeight)
+                        .lineTo(tableX + tableWidth, y + rowHeight)
+                        .lineWidth(0.5)
+                        .strokeColor(GRID)
+                        .stroke();
+
+                    y += rowHeight;
                 });
 
-                // Draw table border
-                doc.rect(xStart, doc.y - currentY + 1, tableWidth, currentY - (doc.y - currentY + 1))
-                    .stroke();
-
-                // Footer
-                const pageCount = doc.bufferedPageRange().count;
-                doc.fontSize(8);
-                doc.font('Helvetica');
-                doc.fillColor('#999999');
-                doc.text(
-                    `Generated by Karrali POS | Page 1 of ${pageCount}`,
-                    doc.page.width / 2,
-                    doc.page.height - 20,
-                    { align: 'center' }
-                );
+                // ============================
+                // Footer with the real page numbers
+                // ============================
+                const range = doc.bufferedPageRange();
+                for (let i = range.start; i < range.start + range.count; i++) {
+                    doc.switchToPage(i);
+                    doc.page.margins.bottom = 0;
+                    doc.font('Helvetica').fontSize(8).fillColor('#9A8A8F');
+                    doc.text(
+                        `Generated by Karrali POS | Page ${i + 1} of ${range.count}`,
+                        doc.page.margins.left,
+                        doc.page.height - 20,
+                        {
+                            width: doc.page.width - doc.page.margins.left - doc.page.margins.right,
+                            align: 'center',
+                            lineBreak: false,
+                        }
+                    );
+                }
 
                 // Finalize the PDF
                 doc.end();
